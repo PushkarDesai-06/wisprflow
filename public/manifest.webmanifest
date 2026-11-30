@@ -1,0 +1,9 @@
+{
+  "name": "OrderIt Waiter",
+  "short_name": "OrderIt",
+  "start_url": "/waiter",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#c52031",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

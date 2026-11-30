@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand: #c52031;
+  --color-brand-dark: #a3182a;
+  --color-brand-soft: #fdecee;
+  --color-ink: #212121;
+  --color-slate: #4b5964;
+  --color-muted: #7b8794;
+  --color-line: #e3e6ea;
+  --color-canvas: #f3f4f6;
+  --color-panel: #ffffff;
+  --color-veg: #1b8a3a;
+  --color-nonveg: #c52031;
+  --color-state-blank: #ffffff;
+  --color-state-running: #dbeafe;
+  --color-state-running-border: #60a5fa;
+  --color-state-kot: #fef3c7;
+  --color-state-kot-border: #f59e0b;
+  --color-state-printed: #dcfce7;
+  --color-state-printed-border: #22c55e;
+  --font-sans: var(--font-poppins), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --animate-flash: flash 1.6s ease-out;
+  --animate-pop: pop 0.25s ease-out;
+  --animate-pulse-ring: pulse-ring 1.4s ease-out infinite;
+}
+
+@keyframes flash {
+  0% { background-color: #fff3c4; }
+  100% { background-color: transparent; }
+}
+
+@keyframes pop {
+  0% { transform: scale(0.96); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes pulse-ring {
+  0% { transform: scale(1); opacity: 0.6; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+
+html,
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff;
+  }
+}

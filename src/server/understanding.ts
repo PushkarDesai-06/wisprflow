@@ -1,0 +1,329 @@
+import { z } from "zod";
+import type { Clarification, ClarifyOption, OrderAction, Understanding } from "@/core/actions";
+import { orderActionSchema } from "@/core/actions";
+import { detectLanguage, type ParserInput, parseCommand } from "@/core/rule-parser";
+import { config } from "./config";
+
+export interface UnderstandingProvider {
+  name: string;
+  parse(input: ParserInput & { recentTurns: { transcript: string; summary: string }[] }): Promise<Understanding>;
+}
+
+export const ruleUnderstanding: UnderstandingProvider = {
+  name: "rule",
+  async parse(input) {
+    return parseCommand(input);
+  },
+};
+
+const OPS = ["add", "remove", "set_qty", "change_qty", "customise", "set_variant", "replace", "note"] as const;
+const INTENTS = ["none", "send", "undo", "review"] as const;
+
+function responseFormat() {
+  return process.env.SARVAM_LLM_FORMAT === "schema" ? "schema" : "object";
+}
+
+export function buildActionSchema(input: ParserInput) {
+  const itemIds = input.menu.filter((item) => item.available).map((item) => item.id);
+  const lineIds = input.lines.map((line) => line.lineId);
+  const customisationIds = [...new Set(input.menu.flatMap((item) => item.customisations.map((c) => c.id)))];
+  const variantIds = [...new Set(input.menu.flatMap((item) => item.variants.map((variant) => variant.id)))];
+  const enumOrString = (values: string[]) => (values.length ? { type: "string", enum: values } : { type: "string" });
+
+  const properties: Record<string, unknown> = {
+    op: { type: "string", enum: OPS },
+    qty: { type: "integer", minimum: 1, maximum: 99 },
+    delta: { type: "integer", minimum: -99, maximum: 99 },
+    variant: enumOrString(variantIds),
+    add: { type: "array", items: enumOrString(customisationIds) },
+    remove: { type: "array", items: enumOrString(customisationIds) },
+    note: { type: "string", maxLength: 120 },
+  };
+  if (itemIds.length) properties.item = { type: "integer", enum: itemIds };
+  if (lineIds.length) properties.line = { type: "integer", enum: lineIds };
+
+  const nullable = Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, key === "op" ? value : { anyOf: [value, { type: "null" }] }]));
+  const action =
+    responseFormat() === "schema"
+      ? { type: "object", additionalProperties: false, properties: nullable, required: Object.keys(nullable) }
+      : { type: "object", additionalProperties: false, properties, required: ["op"] };
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      intent: { type: "string", enum: INTENTS },
+      actions: { type: "array", items: action },
+      ask: {
+        type: "object",
+        additionalProperties: false,
+        properties: { question: { type: "string" }, options: { type: "array", items: action, minItems: 2, maxItems: 6 } },
+        required: ["question", "options"],
+      },
+      unclear: { type: "boolean" },
+    },
+    required: ["actions"],
+  };
+}
+
+const llmAction = z.object({
+  op: z.enum(OPS),
+  item: z.number().int().nullish(),
+  line: z.number().int().nullish(),
+  variant: z.string().nullish(),
+  qty: z.number().int().nullish(),
+  delta: z.number().int().nullish(),
+  add: z.array(z.string()).nullish(),
+  remove: z.array(z.string()).nullish(),
+  note: z.string().nullish(),
+});
+
+const llmResponse = z.object({
+  intent: z.enum(INTENTS).nullish(),
+  actions: z.array(llmAction).nullish(),
+  ask: z.object({ question: z.string(), options: z.array(z.unknown()) }).nullish(),
+  unclear: z.boolean().nullish(),
+});
+
+type LlmAction = z.infer<typeof llmAction>;
+
+export class SoldOutError extends Error {
+  constructor(public itemName: string) {
+    super(`${itemName} is not available right now`);
+  }
+}
+
+export function convertLlmAction(raw: LlmAction, input: ParserInput): OrderAction {
+  const lineIds = new Set(input.lines.map((line) => line.lineId));
+  const itemIds = new Set(input.menu.filter((item) => item.available).map((item) => item.id));
+  const needLine = () => {
+    if (raw.line == null || !lineIds.has(raw.line)) throw new Error(`line ${raw.line} is not in the order`);
+    return raw.line;
+  };
+  const needItem = () => {
+    const soldOut = input.menu.find((item) => item.id === raw.item && !item.available);
+    if (soldOut) throw new SoldOutError(soldOut.name);
+    if (raw.item == null || !itemIds.has(raw.item)) throw new Error(`item ${raw.item} is not an available menu item`);
+    return raw.item;
+  };
+  const positiveQty = raw.qty && raw.qty > 0 ? raw.qty : undefined;
+  let action: OrderAction;
+  switch (raw.op) {
+    case "add":
+      action = { type: "add", itemId: needItem(), variantId: raw.variant ?? null, qty: positiveQty ?? 1, customisations: raw.add ?? [], note: raw.note ?? undefined };
+      break;
+    case "remove":
+      action = { type: "remove", lineId: needLine(), qty: positiveQty };
+      break;
+    case "set_qty":
+      if (raw.qty == null) throw new Error("set_qty needs qty");
+      action = { type: "set_quantity", lineId: needLine(), qty: raw.qty };
+      break;
+    case "change_qty":
+      if (!raw.delta) throw new Error("change_qty needs delta");
+      action = { type: "change_quantity", lineId: needLine(), delta: raw.delta };
+      break;
+    case "customise":
+      action = { type: "customise", lineId: needLine(), add: raw.add ?? [], remove: raw.remove ?? [] };
+      break;
+    case "set_variant":
+      if (!raw.variant) throw new Error("set_variant needs variant");
+      action = { type: "set_variant", lineId: needLine(), variantId: raw.variant };
+      break;
+    case "replace":
+      action = { type: "replace", lineId: needLine(), itemId: needItem(), variantId: raw.variant ?? null };
+      break;
+    case "note":
+      action = { type: "set_note", lineId: needLine(), note: raw.note ?? "" };
+      break;
+  }
+  return orderActionSchema.parse(action);
+}
+
+export function extractJson(content: string): unknown {
+  const text = content.replace(/```(?:json)?/g, "").trim();
+  const start = text.indexOf("{");
+  if (start < 0) throw new Error("no JSON object in model reply");
+  try {
+    return JSON.parse(text.slice(start));
+  } catch {
+    let depth = 0;
+    let inString = false;
+    for (let i = start; i < text.length; i++) {
+      const char = text[i];
+      if (inString) {
+        if (char === "\\") i++;
+        else if (char === '"') inString = false;
+      } else if (char === '"') inString = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) return JSON.parse(text.slice(start, i + 1));
+    }
+    throw new Error("model reply has incomplete JSON");
+  }
+}
+
+function describeMenu(input: ParserInput) {
+  return input.menu
+    .map((item) => {
+      const parts = [`${item.id} ${item.name}`];
+      if (item.aliases.length) parts.push(`aka ${item.aliases.join(", ")}`);
+      if (item.variants.length) parts.push(`variants ${item.variants.map((v) => v.id).join("/")} (default ${item.variants[0].id})`);
+      if (item.customisations.length) parts.push(`custom ${item.customisations.map((c) => c.id).join(",")}`);
+      if (!item.available) parts.push("SOLD OUT");
+      return parts.join(" | ");
+    })
+    .join("\n");
+}
+
+function describeOrder(input: ParserInput) {
+  if (!input.lines.length) return "(empty)";
+  return input.lines
+    .map(
+      (line) =>
+        `line ${line.lineId}: ${line.qty} x ${line.name}${line.variantName ? ` (${line.variantName})` : ""} [item ${line.itemId}]${line.customisations.length ? ` custom ${line.customisations.join(",")}` : ""}`,
+    )
+    .join("\n");
+}
+
+const SYSTEM_PROMPT = `You turn an Indian restaurant waiter's command into JSON order actions. The waiter mixes English, Hindi and Kannada.
+Numbers: ek/ondu=1, do/eradu=2, teen/mooru=3, char/naalku=4, paanch/aidu=5.
+
+Output ONLY one compact JSON object: {"intent":"none","actions":[...]} and, only when truly needed, "ask".
+Action fields (include only the ones that apply):
+- {"op":"add","item":ID,"qty":N,"variant":"id","add":["custom_id"],"note":"text"}
+- {"op":"remove","line":ID} or {"op":"remove","line":ID,"qty":N} to remove only N
+- {"op":"set_qty","line":ID,"qty":N}      "make it N", "N kar do", "N maadi"
+- {"op":"change_qty","line":ID,"delta":N}  "N more", "ek aur", "innondu" (negative to reduce)
+- {"op":"customise","line":ID,"add":["less_spicy"],"remove":[]}
+- {"op":"set_variant","line":ID,"variant":"plain"}  ("naan without butter" = plain)
+- {"op":"replace","line":ID,"item":ID}     "X bola tha, Y nahi" / "I said X not Y": replace line of Y with item X
+- {"op":"note","line":ID,"note":"text"}
+
+Rules:
+1. Only use item IDs from MENU and line IDs from CURRENT ORDER. Never invent dishes. Never add SOLD OUT items.
+2. If the dish is already in CURRENT ORDER, act on its line (set_qty, change_qty, remove, customise). Use add only for new dishes.
+3. "it", "woh", "that", "adu" mean the LAST CHANGED line.
+4. A word that matches one item's name or alias is that item (coffee = Filter Coffee, naan = Naan, soda = Fresh Lime Soda). Do not ask.
+5. Use "ask" ONLY when a word matches several different menu dishes and the current order does not settle it, e.g. "one chicken". Put one complete action per option in ask.options and leave actions empty. Almost every command needs no ask.
+6. intent "send" for send to kitchen / KOT bhej do; "undo" for undo / wapas; "review" only for confirm / review / repeat the order. Otherwise "none".
+7. Noise or no order instruction: {"intent":"none","actions":[],"unclear":true}.`;
+
+const FEW_SHOTS = `Examples:
+Order: line 3: 2 x Naan (Butter) [item 19]
+"naan four kar do aur ek dal makhani" => {"intent":"none","actions":[{"op":"set_qty","line":3,"qty":4},{"op":"add","item":11,"qty":1}]}
+"do aur naan" => {"intent":"none","actions":[{"op":"change_qty","line":3,"delta":2}]}
+"ek naan without butter" => {"intent":"none","actions":[{"op":"remove","line":3,"qty":1},{"op":"add","item":19,"qty":1,"variant":"plain"}]}
+"make it four" (last changed line 3) => {"intent":"none","actions":[{"op":"set_qty","line":3,"qty":4}]}
+"add one chicken" => {"intent":"none","actions":[],"ask":{"question":"Which chicken?","options":[{"op":"add","item":15,"qty":1},{"op":"add","item":4,"qty":1},{"op":"add","item":25,"qty":1}]}}
+"KOT bhej do" => {"intent":"send","actions":[]}`;
+
+function optionLabel(action: OrderAction, input: ParserInput) {
+  const item = "itemId" in action ? input.menu.find((candidate) => candidate.id === action.itemId) : undefined;
+  if (item) {
+    const variant = "variantId" in action && action.variantId ? item.variants.find((v) => v.id === action.variantId) : undefined;
+    return variant && item.variants[0]?.id !== variant.id ? `${variant.name} ${item.name}` : item.name;
+  }
+  const line = "lineId" in action ? input.lines.find((candidate) => candidate.lineId === action.lineId) : undefined;
+  return line?.name ?? "Option";
+}
+
+function buildClarification(ask: { question: string; options: unknown[] }, actions: OrderAction[], input: ParserInput): Clarification | null {
+  const actedItems = new Set(actions.flatMap((action) => ("itemId" in action ? [action.itemId] : [])));
+  const actedLines = new Set(actions.flatMap((action) => ("lineId" in action ? [action.lineId] : [])));
+  const options: ClarifyOption[] = [];
+  const seen = new Set<string>();
+  for (const rawOption of ask.options) {
+    const parsed = llmAction.safeParse(rawOption);
+    if (!parsed.success) continue;
+    let converted: OrderAction;
+    try {
+      converted = convertLlmAction(parsed.data, input);
+    } catch {
+      continue;
+    }
+    if ("itemId" in converted && actedItems.has(converted.itemId)) continue;
+    if (!("itemId" in converted) && "lineId" in converted && actedLines.has(converted.lineId)) continue;
+    const label = optionLabel(converted, input);
+    if (seen.has(label)) continue;
+    seen.add(label);
+    options.push({ label, actions: [converted] });
+  }
+  if (options.length < 2) return null;
+  return { question: ask.question.trim() || "Which one?", options };
+}
+
+async function requestCompletion(apiKey: string, model: string, user: string, schema: object) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.llmTimeoutMs);
+  try {
+    const response = await fetch("https://api.sarvam.ai/v1/chat/completions", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "content-type": "application/json", "api-subscription-key": apiKey },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 500,
+        reasoning_effort: null,
+        messages: [
+          { role: "system", content: `${SYSTEM_PROMPT}\n\n${FEW_SHOTS}` },
+          { role: "user", content: responseFormat() === "schema" ? user : `${user}\n\nJSON SCHEMA (follow exactly):\n${JSON.stringify(schema)}` },
+        ],
+        response_format:
+          responseFormat() === "schema"
+            ? { type: "json_schema", json_schema: { name: "order_actions", strict: true, schema } }
+            : { type: "json_object" },
+      }),
+    });
+    if (!response.ok) throw new Error(`Sarvam chat ${response.status}: ${(await response.text()).slice(0, 200)}`);
+    const body = (await response.json()) as { choices?: { message?: { content?: string | null } }[] };
+    return body.choices?.[0]?.message?.content ?? "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createSarvamUnderstanding(apiKey: string, model: string): UnderstandingProvider {
+  return {
+    name: `sarvam:${model}`,
+    async parse(input) {
+      const recent = input.recentTurns.slice(-4).map((turn) => `- "${turn.transcript}" => ${turn.summary || "no change"}`).join("\n") || "(none)";
+      const pending = input.pending ? `OPEN QUESTION: ${input.pending.question} (${input.pending.options.map((option) => option.label).join(" | ")})` : "OPEN QUESTION: none";
+      const user = `MENU:\n${describeMenu(input)}\n\nCURRENT ORDER:\n${describeOrder(input)}\nLAST CHANGED LINE: ${input.lastLineIds.at(-1) ?? "none"}\nRECENT:\n${recent}\n${pending}\n\nWAITER SAID: "${input.text}"`;
+      const schema = buildActionSchema(input);
+
+      let parsed: z.infer<typeof llmResponse> | null = null;
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 2 && !parsed; attempt++) {
+        try {
+          parsed = llmResponse.parse(extractJson(await requestCompletion(apiKey, model, user, schema)));
+        } catch (error) {
+          lastError = error;
+          if (error instanceof Error && /Sarvam chat \d|abort/i.test(error.message + error.name)) break;
+        }
+      }
+      if (!parsed) throw lastError instanceof Error ? lastError : new Error(String(lastError));
+
+      const language = detectLanguage(input.text);
+      const intent = parsed.intent ?? "none";
+      let actions: OrderAction[];
+      try {
+        actions = (parsed.actions ?? []).map((action) => convertLlmAction(action, input));
+      } catch (error) {
+        if (error instanceof SoldOutError) return { actions: [], intent: "none", clarify: null, language, provider: this.name, error: error.message };
+        throw error;
+      }
+      const clarify = parsed.ask ? buildClarification(parsed.ask, actions, input) : null;
+      if (!actions.length && !clarify && intent === "none") {
+        return { actions: [], intent, clarify: null, language, provider: this.name, error: "Unclear instruction" };
+      }
+      return { actions, intent, clarify, language, provider: this.name };
+    },
+  };
+}
+
+export function getUnderstanding(): UnderstandingProvider {
+  if (config.understandingProvider === "sarvam" && config.sarvamApiKey) {
+    return createSarvamUnderstanding(config.sarvamApiKey, config.sarvamLlmModel);
+  }
+  return ruleUnderstanding;
+}

@@ -1,0 +1,21 @@
+services:
+  orderit:
+    build: .
+    image: orderit:latest
+    container_name: orderit
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      SARVAM_LLM_MODEL: ${SARVAM_LLM_MODEL:-sarvam-105b-conversations}
+      STT_PROVIDER: ${STT_PROVIDER:-sarvam}
+      UNDERSTANDING_PROVIDER: ${UNDERSTANDING_PROVIDER:-sarvam}
+      ORDER_SINK: ${ORDER_SINK:-sqlite}
+      SARVAM_STT_LANGUAGE: ${SARVAM_STT_LANGUAGE:-auto}
+      SARVAM_STT_MODE: ${SARVAM_STT_MODE:-codemix}
+    volumes:
+      - orderit-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  orderit-data:
