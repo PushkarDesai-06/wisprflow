@@ -14,6 +14,13 @@ export function micSupported() {
   return typeof window !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia) && typeof AudioWorkletNode !== "undefined";
 }
 
+export function micUnavailableReason() {
+  if (typeof window === "undefined") return null;
+  if (!window.isSecureContext) return "Voice needs HTTPS";
+  if (!micSupported()) return "Browser can't record";
+  return null;
+}
+
 function scheduleIdleRelease() {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(releaseMic, IDLE_RELEASE_MS);
@@ -30,13 +37,7 @@ export function warmMic() {
   }
   warming ??= (async () => {
     try {
-      if (!context || context.state === "closed") {
-        try {
-          context = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
-        } catch {
-          context = new AudioContext({ latencyHint: "interactive" });
-        }
-      }
+      if (!context || context.state === "closed") context = new AudioContext({ latencyHint: "interactive" });
       if (context.state === "suspended") await context.resume();
       if (!stream || stream.getAudioTracks()[0]?.readyState !== "live") {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -49,6 +50,9 @@ export function warmMic() {
         capture.port.onmessage = (event) => {
           if (event.data?.type === "frame") onFrame?.(event.data.pcm, event.data.level ?? 0);
         };
+        const mute = context.createGain();
+        mute.gain.value = 0;
+        capture.connect(mute).connect(context.destination);
       }
       source?.disconnect();
       source = context.createMediaStreamSource(stream);
@@ -59,6 +63,20 @@ export function warmMic() {
     }
   })();
   return warming;
+}
+
+export function micDiagnostics() {
+  const track = stream?.getAudioTracks()[0];
+  return {
+    context: context?.state ?? "none",
+    sampleRate: context?.sampleRate ?? 0,
+    track: track?.readyState ?? "none",
+    muted: track?.muted ?? null,
+    enabled: track?.enabled ?? null,
+    label: track?.label ?? "",
+    worklet: Boolean(capture),
+    userAgent: navigator.userAgent,
+  };
 }
 
 export function startCapture(handler: FrameHandler) {

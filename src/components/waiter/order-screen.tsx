@@ -11,7 +11,7 @@ import { Button, ErrorState, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
 import { formatRupees, KOT_TYPE_LABEL, lineLabel } from "@/lib/format";
 import type { CommandResult, Health, MenuItem, OrderDetail } from "@/lib/types";
-import { micSupported, vibrate } from "@/voice/mic";
+import { micSupported, micUnavailableReason, vibrate } from "@/voice/mic";
 import { LineEditSheet, ManualAddSheet, ReviewSheet } from "./sheets";
 import { KITCHEN_STATUS_STYLE } from "./state";
 import { useVoice } from "./use-voice";
@@ -405,7 +405,7 @@ export function OrderScreen({ tableId }: { tableId: number }) {
             <div className="flex flex-col items-center">
               <button
                 type="button"
-                aria-label={voiceReady ? (listening ? "Stop listening" : "Hold to talk") : "Voice key not set"}
+                aria-label={voiceReady ? (listening ? "Stop listening" : "Hold to talk") : "Voice unavailable"}
                 disabled={!voiceReady || !orderId || voice.phase === "processing" || voice.phase === "finishing"}
                 onPointerDown={(event) => {
                   event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -439,7 +439,7 @@ export function OrderScreen({ tableId }: { tableId: number }) {
                 )}
               </button>
               <span className="mt-1 text-[10px] font-semibold text-muted">
-                {!voiceReady ? (health ? "Voice: key not set" : "Checking voice…") : listening ? (voice.latched ? "Tap to finish" : "Release to finish") : "Hold or tap to talk"}
+                {!voiceReady ? (!health ? "Checking voice…" : !health.providers.stt.ready ? "Voice: key not set" : (micUnavailableReason() ?? "Mic unavailable")) : listening ? (voice.latched ? "Tap to finish" : "Release to finish") : "Hold or tap to talk"}
               </span>
             </div>
             <div className="flex justify-end">

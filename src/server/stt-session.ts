@@ -43,6 +43,7 @@ type ClientMessage =
   | { type: "start"; sessionId: string; orderId: number }
   | { type: "stop"; sessionId: string }
   | { type: "cancel"; sessionId: string }
+  | { type: "diag"; sessionId: string; details: Record<string, unknown> }
   | { type: "ping" };
 
 type Session = {
@@ -138,6 +139,10 @@ export function handleSttConnection(ws: WebSocket) {
       send({ type: "pong" });
       return;
     }
+    if (message.type === "diag") {
+      console.log(`[stt] diag ${message.sessionId} bytes=${session?.bytes ?? 0}`, JSON.stringify(message.details));
+      return;
+    }
     if (message.type === "start") {
       if (!provider) {
         send({ type: "error", sessionId: message.sessionId, code: "no_key", message: "Voice: key not set" });
@@ -209,6 +214,7 @@ export function handleSttConnection(ws: WebSocket) {
       if (current.stopped) return;
       current.stopped = true;
       current.stoppedAt = Date.now();
+      console.log(`[stt] stop ${current.id} bytes=${current.bytes} audioMs=${Math.round(current.bytes / 32)} heldMs=${current.stoppedAt - current.startedAt}`);
       if (current.bytes < 16000 * 2 * 0.3) {
         current.finalized = true;
         current.stream?.abort();

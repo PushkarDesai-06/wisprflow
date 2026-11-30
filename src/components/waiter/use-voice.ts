@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CommandResult } from "@/lib/types";
-import { micIsLive, releaseMic, startCapture, stopCapture, vibrate, warmMic } from "@/voice/mic";
+import { micDiagnostics, releaseMic, startCapture, stopCapture, vibrate, warmMic } from "@/voice/mic";
 import { SttClient, type SttEvent } from "@/voice/stt-client";
 
 export type VoicePhase = "idle" | "listening" | "finishing" | "processing";
@@ -29,6 +29,7 @@ export function useVoice({ orderId, enabled, onResult, onError, onStatus }: Opti
   const client = useRef<SttClient | null>(null);
   const session = useRef<string | null>(null);
   const pressedAt = useRef(0);
+  const frameCount = useRef(0);
   const phaseRef = useRef<VoicePhase>("idle");
   const maxTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const processingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -115,6 +116,7 @@ export function useVoice({ orderId, enabled, onResult, onError, onStatus }: Opti
     if (maxTimer.current) clearTimeout(maxTimer.current);
     setPhaseBoth("finishing");
     await stopCapture(400);
+    client.current?.diag({ ...micDiagnostics(), frames: frameCount.current, heldMs: Math.round(performance.now() - pressedAt.current) });
     client.current?.stop();
     setPhaseBoth("processing");
     processingTimer.current = setTimeout(() => {
@@ -139,14 +141,14 @@ export function useVoice({ orderId, enabled, onResult, onError, onStatus }: Opti
     setHeard(null);
     setPhaseBoth("listening");
     session.current = client.current.start(orderId);
-    let frameCount = 0;
+    frameCount.current = 0;
     const handleFrame = (pcm: ArrayBuffer, level: number) => {
       client.current?.audio(pcm);
-      frameCount += 1;
-      if (levelRef.current && frameCount % 2 === 0) levelRef.current.style.transform = `scale(${1 + Math.min(0.6, level * 6)})`;
+      frameCount.current += 1;
+      if (levelRef.current && frameCount.current % 2 === 0) levelRef.current.style.transform = `scale(${1 + Math.min(0.6, level * 6)})`;
     };
     try {
-      if (!micIsLive()) await warmMic();
+      await warmMic();
       if (!isCapturePhase(phaseRef.current)) return;
       startCapture(handleFrame);
     } catch (error) {
@@ -154,7 +156,8 @@ export function useVoice({ orderId, enabled, onResult, onError, onStatus }: Opti
       reset();
       vibrate("error");
       const denied = error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "SecurityError");
-      callbacks.current.onError(denied ? "Microphone access is blocked. Allow the mic or type the order." : "Could not start the microphone. Type the order instead.");
+      const detail = error instanceof Error ? ` (${error.name}: ${error.message})` : "";
+      callbacks.current.onError(denied ? "Microphone access is blocked. Allow the mic or type the order." : `Could not start the microphone${detail}. Type the order instead.`);
       return;
     }
     maxTimer.current = setTimeout(() => void finish(), MAX_LISTEN_MS);

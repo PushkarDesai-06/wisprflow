@@ -98,6 +98,11 @@ export class SttClient {
     if (this.activeSession) this.enqueue(pcm);
   }
 
+  diag(details: Record<string, unknown>) {
+    if (!this.activeSession) return;
+    this.enqueue(JSON.stringify({ type: "diag", sessionId: this.activeSession, details }));
+  }
+
   stop() {
     if (!this.activeSession) return;
     this.enqueue(JSON.stringify({ type: "stop", sessionId: this.activeSession }));
