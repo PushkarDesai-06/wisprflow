@@ -25,7 +25,12 @@ describe("waiter voice flow on table 4", () => {
 
   test("add multiple dishes", async () => {
     const result = await runCommand(order().id, "Add two paneer butter masala and one naan", "text");
-    expect(result.status).toBe("applied");
+    expect(result.status).toBe("clarify");
+    expect(result.clarify!.question).toBe("Which naan?");
+    expect(result.clarify!.options.map((option) => option.label)).toEqual(["Butter Naan", "Plain Naan", "Garlic Naan"]);
+    expect(linesOf(order().id)).toEqual(["2 Paneer Butter Masala"]);
+    const answer = resolveClarification(order().id, 0);
+    expect(answer.status).toBe("applied");
     expect(linesOf(order().id)).toEqual(["2 Paneer Butter Masala", "1 Naan/Butter"]);
   });
 
@@ -73,8 +78,11 @@ describe("waiter voice flow on table 4", () => {
     expect(ask.status).toBe("clarify");
     expect(ask.clarify!.options.map((option) => option.label)).toContain("Chicken Tikka");
     const answer = await runCommand(order().id, "chicken tikka", "text");
-    expect(answer.status).toBe("applied");
-    expect(linesOf(order().id).some((line) => line.startsWith("1 Chicken Tikka"))).toBe(true);
+    expect(answer.status).toBe("clarify");
+    expect(answer.clarify!.question).toBe("Which chicken tikka?");
+    const size = await runCommand(order().id, "half", "text");
+    expect(size.status).toBe("applied");
+    expect(linesOf(order().id)).toContain("1 Chicken Tikka/Half");
   });
 
   test("clarification chip", async () => {
@@ -127,7 +135,7 @@ describe("prompt scenarios on table 5", () => {
     expect(linesOf(order().id)).toEqual(["3 Naan/Butter", "1 Paneer Butter Masala[less_spicy]", "2 Fresh Lime Soda/Sweet", "1 Naan/Plain"]);
   });
   test("correction", async () => {
-    await runCommand(order().id, "one chicken tikka", "text");
+    await runCommand(order().id, "one half chicken tikka", "text");
     await runCommand(order().id, "Paneer tikka bola tha, chicken tikka nahi", "text");
     const lines = linesOf(order().id);
     expect(lines.some((line) => line.includes("Paneer Tikka"))).toBe(true);

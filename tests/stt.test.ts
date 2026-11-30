@@ -7,7 +7,7 @@ import { WebSocketServer } from "ws";
 process.env.DATABASE_PATH = join(mkdtempSync(join(tmpdir(), "orderit-stt-")), "test.db");
 process.env.UNDERSTANDING_PROVIDER = "rule";
 process.env.STT_PROVIDER = "mock";
-process.env.MOCK_STT_SCRIPT = "add two paneer butter masala and one naan";
+process.env.MOCK_STT_SCRIPT = "add two paneer butter masala and one butter naan";
 process.env.MOCK_STT_BATCH_TEXT = "teen masala dosa";
 
 const { seedDatabase } = await import("../src/server/seed");

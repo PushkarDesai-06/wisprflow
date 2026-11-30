@@ -42,6 +42,7 @@ export type Understanding = {
   actions: OrderAction[];
   intent: Intent;
   clarify: Clarification | null;
+  queue?: Clarification[];
   language: string;
   provider: string;
   error?: string;

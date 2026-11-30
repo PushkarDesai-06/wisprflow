@@ -70,6 +70,7 @@ export type PendingClarification = {
   question: string;
   options: { label: string; actions: unknown[] }[];
   createdAt: number;
+  queue?: { question: string; options: { label: string; actions: unknown[] }[] }[];
 };
 
 export const orders = sqliteTable("orders", {

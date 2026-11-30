@@ -1,11 +1,11 @@
-import type { Understanding } from "@/core/actions";
-import type { ParserInput } from "@/core/rule-parser";
+import type { Clarification, OrderAction } from "@/core/actions";
+import { answerToPending, type ParserInput } from "@/core/rule-parser";
 import { lineLabel } from "@/core/summary";
 import { listMenuItems } from "./menu";
 import { applyActions, OrderError, setConversation, undoLast } from "./orders";
 import { getOrderSink } from "./sink";
 import { getOrderDetail } from "./queries";
-import { getUnderstanding, ruleUnderstanding } from "./understanding";
+import { answeredPending, askForUnspokenVariants, getUnderstanding, ruleUnderstanding } from "./understanding";
 
 export type CommandStatus = "applied" | "clarify" | "sent" | "undone" | "review" | "nothing" | "error";
 
@@ -94,10 +94,17 @@ async function execute(orderId: number, transcript: string, source: "voice" | "t
   }
 
   const input = buildParserInput(orderId, text);
+  if (input.pending) {
+    const index = answerToPending(text, input.pending);
+    if (index >= 0) return finish(resolveClarification(orderId, index, { transcript: text, source }));
+  }
   const { result, fallbackReason } = await understand(input);
   const common = { ...base, provider: result.provider, language: result.language, fallbackReason };
+  const carriedQueue = input.pending && answeredPending(result.actions, input) ? ((getOrderDetail(orderId)?.order.context.pending?.queue ?? []) as Clarification[]) : [];
+  const questions = [...(result.clarify ? [result.clarify] : []), ...(result.queue ?? []), ...carriedQueue];
+  const nextQuestion = questions[0] ?? null;
 
-  if (!result.actions.length && !result.clarify && result.intent === "none") {
+  if (!result.actions.length && !nextQuestion && result.intent === "none") {
     setConversation(orderId, { transcript: text, summary: "not understood" });
     return finish({
       ...common,
@@ -115,7 +122,7 @@ async function execute(orderId: number, transcript: string, source: "voice" | "t
         source,
         provider: result.provider,
         transcript: text,
-        context: { pending: result.clarify ? toPending(result) : null },
+        context: { pending: toPending(questions) },
       });
       summary = applied.summary;
       changedLineIds = applied.changedLineIds;
@@ -126,23 +133,20 @@ async function execute(orderId: number, transcript: string, source: "voice" | "t
       }
       throw error;
     }
-  } else if (result.clarify) {
-    setConversation(orderId, { pending: toPending(result), transcript: text, summary: `asked: ${result.clarify.question}` });
+  } else if (nextQuestion) {
+    setConversation(orderId, { pending: toPending(questions), transcript: text, summary: `asked: ${nextQuestion.question}` });
   }
 
   const warning = result.error && result.actions.length ? ` (${result.error})` : "";
 
-  if (result.clarify) {
+  if (nextQuestion) {
     return finish({
       ...common,
       status: "clarify",
       tone: "attention",
-      banner: summary ? `${summary}. ${result.clarify.question}` : result.clarify.question,
+      banner: summary ? `${summary}. ${nextQuestion.question}` : nextQuestion.question,
       changedLineIds,
-      clarify: {
-        question: result.clarify.question,
-        options: result.clarify.options.map((option, index) => ({ label: option.label, index })),
-      },
+      clarify: chipsFor(nextQuestion),
     });
   }
 
@@ -185,60 +189,55 @@ async function execute(orderId: number, transcript: string, source: "voice" | "t
   return finish({ ...common, status: "applied", tone: warning ? "attention" : "success", banner: `${summary}${warning}`, changedLineIds });
 }
 
-function toPending(result: Understanding) {
-  return result.clarify ? { question: result.clarify.question, options: result.clarify.options, createdAt: Date.now() } : null;
+function toPending(questions: Clarification[]) {
+  const [first, ...queue] = questions;
+  return first ? { question: first.question, options: first.options, createdAt: Date.now(), queue } : null;
 }
 
-export function resolveClarification(orderId: number, optionIndex: number): CommandResult {
+function chipsFor(question: Clarification) {
+  return { question: question.question, options: question.options.map((option, index) => ({ label: option.label, index })) };
+}
+
+export function resolveClarification(orderId: number, optionIndex: number, spoken?: { transcript: string; source: "voice" | "text" }): CommandResult {
   const started = Date.now();
   const detail = getOrderDetail(orderId);
   const pending = detail?.order.context.pending;
   const option = pending?.options[optionIndex];
+  const provider = spoken ? "answer" : "chip";
+  const transcript = spoken?.transcript ?? option?.label ?? "";
+  const result = (fields: Pick<CommandResult, "status" | "tone" | "banner"> & Partial<CommandResult>): CommandResult => ({
+    changedLineIds: [],
+    clarify: null,
+    provider,
+    transcript,
+    language: "en-IN",
+    latencyMs: Date.now() - started,
+    ...fields,
+  });
   if (!pending || !option) {
-    return {
-      status: "error",
-      tone: "attention",
-      banner: "That question has expired. Please repeat the instruction.",
-      changedLineIds: [],
-      clarify: null,
-      provider: "chip",
-      transcript: "",
-      language: "en-IN",
-      latencyMs: 0,
-    };
+    return result({ status: "error", tone: "attention", banner: "That question has expired. Please repeat the instruction." });
   }
+
+  const followUp = askForUnspokenVariants(option.actions as OrderAction[], buildParserInput(orderId, option.label));
+  const next = [...followUp.questions, ...((pending.queue ?? []) as Clarification[])];
   try {
-    const applied = applyActions(orderId, option.actions as never, {
-      source: "manual",
-      provider: "clarification",
-      transcript: option.label,
-      context: { pending: null },
-    });
-    return {
-      status: "applied",
-      tone: "success",
-      banner: applied.summary || "No change to the order.",
-      changedLineIds: applied.changedLineIds,
-      clarify: null,
-      provider: "chip",
-      transcript: option.label,
-      language: "en-IN",
-      latencyMs: Date.now() - started,
-    };
-  } catch (error) {
-    if (error instanceof OrderError) {
-      return {
-        status: "error",
-        tone: "error",
-        banner: `${error.message}. Order not changed.`,
-        changedLineIds: [],
-        clarify: null,
-        provider: "chip",
-        transcript: option.label,
-        language: "en-IN",
-        latencyMs: Date.now() - started,
-      };
+    const applied = followUp.actions.length
+      ? applyActions(orderId, followUp.actions, {
+          source: spoken?.source ?? "manual",
+          provider: "clarification",
+          transcript,
+          context: { pending: toPending(next) },
+        })
+      : null;
+    if (!applied) setConversation(orderId, { pending: toPending(next), transcript, summary: next.length ? `asked: ${next[0].question}` : "no change" });
+    const summary = applied?.summary ?? "";
+    const changedLineIds = applied?.changedLineIds ?? [];
+    if (next.length) {
+      return result({ status: "clarify", tone: "attention", banner: summary ? `${summary}. ${next[0].question}` : next[0].question, changedLineIds, clarify: chipsFor(next[0]) });
     }
+    return result({ status: "applied", tone: "success", banner: summary || "No change to the order.", changedLineIds });
+  } catch (error) {
+    if (error instanceof OrderError) return result({ status: "error", tone: "error", banner: `${error.message}. Order not changed.` });
     throw error;
   }
 }

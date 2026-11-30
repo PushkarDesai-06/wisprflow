@@ -1,7 +1,16 @@
 import { z } from "zod";
 import type { Clarification, ClarifyOption, OrderAction, Understanding } from "@/core/actions";
 import { orderActionSchema } from "@/core/actions";
-import { detectLanguage, findMenuMentions, type MenuMention, type ParserInput, parseCommand } from "@/core/rule-parser";
+import {
+  type Ambiguity,
+  detectLanguage,
+  findAmbiguities,
+  findMenuMentions,
+  type ParserInput,
+  parseCommand,
+  questionFor,
+  wordSpoken,
+} from "@/core/rule-parser";
 import { config } from "./config";
 
 export interface UnderstandingProvider {
@@ -12,7 +21,14 @@ export interface UnderstandingProvider {
 export const ruleUnderstanding: UnderstandingProvider = {
   name: "rule",
   async parse(input) {
-    return parseCommand(input);
+    const result = parseCommand(input);
+    if (input.pending && !result.clarify && result.actions.length && answeredPending(result.actions, input)) return result;
+    const { actions, questions } = collectQuestions(result.actions, null, input);
+    const covered = (clarify: Clarification) =>
+      questions.some((question) => clarify.options.every((option) => option.actions.every((action) => "itemId" in action && question.options.some((q) => q.actions.some((a) => "itemId" in a && a.itemId === action.itemId)))));
+    const all = result.clarify && !covered(result.clarify) ? [result.clarify, ...questions] : questions;
+    const [clarify = null, ...queue] = all;
+    return { ...result, actions, clarify, queue };
   },
 };
 
@@ -137,9 +153,11 @@ export function convertLlmAction(raw: LlmAction, input: ParserInput): OrderActio
     case "add":
       action = { type: "add", itemId: item, variantId: raw.variant ?? null, qty: positiveQty ?? 1, customisations: raw.add ?? [], note: raw.note ?? undefined };
       break;
-    case "remove":
-      action = { type: "remove", lineId: line, qty: positiveQty };
+    case "remove": {
+      const lineQty = input.lines.find((candidate) => candidate.lineId === line)?.qty ?? 0;
+      action = { type: "remove", lineId: line, qty: positiveQty && positiveQty < lineQty ? positiveQty : undefined };
       break;
+    }
     case "set_qty":
       action = { type: "set_quantity", lineId: line, qty: raw.qty! };
       break;
@@ -162,39 +180,148 @@ export function convertLlmAction(raw: LlmAction, input: ParserInput): OrderActio
   return orderActionSchema.parse(action);
 }
 
-function ambiguousMentions(input: ParserInput) {
-  return findMenuMentions(input).filter((mention) => mention.itemIds.length > 1);
-}
-
-function describeAmbiguous(mentions: MenuMention[], input: ParserInput) {
-  if (!mentions.length) return "none";
+function describeAmbiguous(ambiguities: Ambiguity[], input: ParserInput) {
+  if (!ambiguities.length) return "none";
   const name = (id: number) => input.menu.find((item) => item.id === id)?.name ?? `Item ${id}`;
-  return mentions.map((mention) => `"${mention.phrase}" = ${mention.itemIds.map((id) => `${id} ${name(id)}`).join(" | ")}`).join("; ");
+  return ambiguities.map((ambiguity) => `"${ambiguity.phrase}" = ${ambiguity.itemIds.map((id) => `${id} ${name(id)}`).join(" | ")}`).join("; ");
 }
 
-export function askInsteadOfGuessing(actions: OrderAction[], clarify: Clarification | null, input: ParserInput) {
-  if (clarify) return { actions, clarify };
-  const mentions = findMenuMentions(input);
-  const namedExactly = new Set(mentions.filter((mention) => mention.itemIds.length === 1).map((mention) => mention.itemIds[0]));
-  for (const mention of mentions) {
-    if (mention.itemIds.length < 2) continue;
-    const guess = actions.find((action) => action.type === "add" && mention.itemIds.includes(action.itemId) && !namedExactly.has(action.itemId));
-    if (guess?.type !== "add") continue;
-    const options = mention.itemIds.slice(0, 6).map((itemId): ClarifyOption => {
-      const allowed = input.menu.find((item) => item.id === itemId)?.customisations.map((c) => c.id) ?? [];
-      const option: OrderAction = {
-        type: "add",
-        itemId,
-        variantId: null,
-        qty: guess.qty,
-        customisations: (guess.customisations ?? []).filter((id) => allowed.includes(id)),
-        note: guess.note,
-      };
-      return { label: optionLabel(option, input), actions: [option] };
-    });
-    return { actions: actions.filter((action) => action !== guess), clarify: { question: `Which ${mention.phrase}?`, options } };
+type AddAction = Extract<OrderAction, { type: "add" }>;
+type Questions = { actions: OrderAction[]; questions: Clarification[] };
+
+const isAdd = (action: OrderAction): action is AddAction => action.type === "add";
+
+function addOption(template: Pick<AddAction, "qty" | "customisations" | "note">, itemId: number, input: ParserInput): ClarifyOption {
+  const allowed = input.menu.find((item) => item.id === itemId)?.customisations.map((c) => c.id) ?? [];
+  const action: OrderAction = {
+    type: "add",
+    itemId,
+    variantId: null,
+    qty: template.qty,
+    customisations: (template.customisations ?? []).filter((id) => allowed.includes(id)),
+    note: template.note,
+  };
+  return { label: optionLabel(action, input), actions: [action] };
+}
+
+function pendingItemIds(input: ParserInput) {
+  return new Set(input.pending?.options.flatMap((option) => option.actions.flatMap((action) => ("itemId" in action ? [action.itemId] : []))) ?? []);
+}
+
+export function askAboutAmbiguousNames(actions: OrderAction[], modelOptions: OrderAction[], input: ParserInput): Questions & { modelOptions: OrderAction[] } {
+  const answered = pendingItemIds(input);
+  const questions: Clarification[] = [];
+  let remaining = actions;
+  let unusedOptions = modelOptions;
+  for (const ambiguity of findAmbiguities(input)) {
+    const inGroup = (action: OrderAction) => isAdd(action) && ambiguity.itemIds.includes(action.itemId);
+    const guesses = remaining.filter((action): action is AddAction => inGroup(action) && !answered.has((action as AddAction).itemId));
+    if (remaining.some((action) => inGroup(action) && answered.has((action as AddAction).itemId))) continue;
+    const offered = unusedOptions.filter(inGroup) as AddAction[];
+    const template = guesses[0] ?? offered[0];
+    const qty = ambiguity.qty ?? template?.qty ?? 1;
+    remaining = remaining.filter((action) => !guesses.includes(action as AddAction));
+    unusedOptions = unusedOptions.filter((action) => !offered.includes(action as AddAction));
+    const options = ambiguity.itemIds.slice(0, 6).map((itemId) => addOption({ qty, customisations: template?.customisations, note: template?.note }, itemId, input));
+    questions.push({ question: ambiguity.question, options });
   }
-  return { actions, clarify };
+  return { actions: remaining, questions, modelOptions: unusedOptions };
+}
+
+export function askForUnspokenVariants(actions: OrderAction[], input: ParserInput): Questions {
+  const mentions = findMenuMentions(input);
+  const lineOf = (lineId: number) => input.lines.find((line) => line.lineId === lineId);
+  const splitFrom = (itemId: number) =>
+    actions.flatMap((action) => (action.type === "remove" || action.type === "set_quantity" || action.type === "change_quantity" ? [lineOf(action.lineId)] : [])).find((line) => line?.itemId === itemId);
+
+  const needsChoice = (action: AddAction) => {
+    const item = input.menu.find((candidate) => candidate.id === action.itemId);
+    if (!item || item.variants.length < 2) return false;
+    const chosen = item.variants.find((variant) => variant.id === action.variantId);
+    const source = splitFrom(item.id);
+    if (source && (!chosen || chosen.id === source.variantId)) {
+      action.variantId = source.variantId;
+      return false;
+    }
+    if (chosen && wordSpoken(input.text, chosen.name)) return false;
+    const mention = mentions.find((candidate) => candidate.itemIds.length === 1 && candidate.itemIds[0] === item.id && candidate.variantSpoken);
+    if (!mention) return true;
+    if (mention.variantId) action.variantId = mention.variantId;
+    return false;
+  };
+
+  const unsized = actions.filter(isAdd).filter(needsChoice);
+  const itemIds = [...new Set(unsized.map((action) => action.itemId))];
+  const questions = itemIds.map((itemId): Clarification => {
+    const item = input.menu.find((candidate) => candidate.id === itemId)!;
+    const group = unsized.filter((action) => action.itemId === itemId);
+    return {
+      question: questionFor(input.menu, [itemId]),
+      options: item.variants.map((variant) => ({
+        label: `${variant.name} ${item.name}`,
+        actions: group.map((action) => ({ ...action, variantId: variant.id })),
+      })),
+    };
+  });
+  return { actions: actions.filter((action) => !unsized.includes(action as AddAction)), questions };
+}
+
+export function dropTotalBesideGroups(actions: OrderAction[]): OrderAction[] {
+  const adds = actions.filter(isAdd);
+  const totals = adds.filter((total) => {
+    if (total.customisations?.length || total.note) return false;
+    const groups = adds.filter((group) => group !== total && group.itemId === total.itemId);
+    const sameSize = groups.every((group) => !total.variantId || group.variantId === total.variantId);
+    return groups.length > 1 && sameSize && groups.reduce((sum, group) => sum + group.qty, 0) === total.qty;
+  });
+  return actions.filter((action) => !totals.includes(action as AddAction));
+}
+
+export function collectQuestions(actions: OrderAction[], modelAsk: { question: string; options: OrderAction[] } | null, input: ParserInput): Questions {
+  const named = askAboutAmbiguousNames(dropTotalBesideGroups(actions), modelAsk?.options ?? [], input);
+  const leftover = modelAsk ? clarificationFrom(modelAsk.question, named.modelOptions, named.actions, input) : null;
+  const sized = askForUnspokenVariants(named.actions, input);
+  return { actions: sized.actions, questions: [...named.questions, ...(leftover ? [leftover] : []), ...sized.questions] };
+}
+
+const STRAY_EDITS: LlmAction["op"][] = ["customise", "set_variant", "note", "set_qty"];
+const OPPOSITE: Record<string, string> = { less_spicy: "extra_spicy", extra_spicy: "less_spicy" };
+
+export function repairLlmActions(raw: LlmAction[], input: ParserInput): LlmAction[] {
+  const lineIds = new Set(input.lines.map((line) => line.lineId));
+  const itemOf = (id: number | null | undefined) => input.menu.find((item) => item.id === id);
+  const repaired: LlmAction[] = [];
+  for (const original of raw) {
+    const action = { ...original };
+    if (ITEM_OPS.includes(action.op) && action.variant != null && !itemOf(action.item)?.variants.some((variant) => variant.id === action.variant)) {
+      action.variant = null;
+    }
+    const stray = STRAY_EDITS.includes(action.op) && (action.line == null || !lineIds.has(action.line));
+    if (stray) {
+      const fits = (candidate: LlmAction) => {
+        const item = itemOf(candidate.item);
+        if (candidate.op !== "add" || !item) return false;
+        if (action.op === "set_variant") return item.variants.some((variant) => variant.id === action.variant);
+        if (action.op === "customise") return [...(action.add ?? []), ...(action.remove ?? [])].every((id) => item.customisations.some((c) => c.id === id));
+        return true;
+      };
+      const target = [...repaired].reverse().find(fits);
+      if (target) {
+        if (action.op === "set_variant") target.variant = action.variant;
+        if (action.op === "note") target.note = action.note;
+        if (action.op === "set_qty" && action.qty) target.qty = action.qty;
+        if (action.op === "customise") {
+          const added = action.add ?? [];
+          const kept = (target.add ?? []).filter((id) => !(action.remove ?? []).includes(id) && !added.some((id2) => OPPOSITE[id2] === id));
+          target.add = [...new Set([...kept, ...added])];
+        }
+        continue;
+      }
+    }
+    repaired.push(action);
+  }
+  const replacedLines = new Set(repaired.filter((action) => action.op === "replace").map((action) => action.line));
+  return repaired.filter((action) => !(action.op === "remove" && replacedLines.has(action.line)));
 }
 
 export function extractJson(content: string): unknown {
@@ -298,20 +425,24 @@ function optionLabel(action: OrderAction, input: ParserInput) {
   return line?.name ?? "Option";
 }
 
-function buildClarification(ask: { question: string; options: unknown[] }, actions: OrderAction[], input: ParserInput): Clarification | null {
+function convertOptions(options: unknown[], input: ParserInput): OrderAction[] {
+  return options.flatMap((rawOption) => {
+    const parsed = llmAction.safeParse(rawOption);
+    if (!parsed.success) return [];
+    try {
+      return [convertLlmAction(repairLlmActions([parsed.data], input)[0], input)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function clarificationFrom(question: string, candidates: OrderAction[], actions: OrderAction[], input: ParserInput): Clarification | null {
   const actedItems = new Set(actions.flatMap((action) => ("itemId" in action ? [action.itemId] : [])));
   const actedLines = new Set(actions.flatMap((action) => ("lineId" in action ? [action.lineId] : [])));
   const options: ClarifyOption[] = [];
   const seen = new Set<string>();
-  for (const rawOption of ask.options) {
-    const parsed = llmAction.safeParse(rawOption);
-    if (!parsed.success) continue;
-    let converted: OrderAction;
-    try {
-      converted = convertLlmAction(parsed.data, input);
-    } catch {
-      continue;
-    }
+  for (const converted of candidates) {
     if ("itemId" in converted && actedItems.has(converted.itemId)) continue;
     if (!("itemId" in converted) && "lineId" in converted && actedLines.has(converted.lineId)) continue;
     const label = optionLabel(converted, input);
@@ -320,7 +451,7 @@ function buildClarification(ask: { question: string; options: unknown[] }, actio
     options.push({ label, actions: [converted] });
   }
   if (options.length < 2) return null;
-  return { question: ask.question.trim() || "Which one?", options };
+  return { question: question.trim() || "Which one?", options };
 }
 
 async function requestCompletion(apiKey: string, model: string, user: string, schema: object) {
@@ -360,7 +491,7 @@ export function createSarvamUnderstanding(apiKey: string, model: string): Unders
     async parse(input) {
       const recent = input.recentTurns.slice(-4).map((turn) => `- "${turn.transcript}" => ${turn.summary || "no change"}`).join("\n") || "(none)";
       const pending = input.pending ? `OPEN QUESTION: ${input.pending.question} (${input.pending.options.map((option) => option.label).join(" | ")})` : "OPEN QUESTION: none";
-      const user = `MENU:\n${describeMenu(input)}\n\nCURRENT ORDER:\n${describeOrder(input)}\nLAST CHANGED LINE: ${input.lastLineIds.at(-1) ?? "none"}\nRECENT:\n${recent}\n${pending}\nAMBIGUOUS: ${describeAmbiguous(ambiguousMentions(input), input)}\n\nWAITER SAID: "${input.text}"`;
+      const user = `MENU:\n${describeMenu(input)}\n\nCURRENT ORDER:\n${describeOrder(input)}\nLAST CHANGED LINE: ${input.lastLineIds.at(-1) ?? "none"}\nRECENT:\n${recent}\n${pending}\nAMBIGUOUS: ${describeAmbiguous(findAmbiguities(input), input)}\n\nWAITER SAID: "${input.text}"`;
       const schema = buildActionSchema(input);
 
       let parsed: z.infer<typeof llmResponse> | null = null;
@@ -377,22 +508,27 @@ export function createSarvamUnderstanding(apiKey: string, model: string): Unders
 
       const language = detectLanguage(input.text);
       const intent = parsed.intent ?? "none";
-      let actions: OrderAction[];
+      let converted: OrderAction[];
       try {
-        actions = (parsed.actions ?? []).map((action) => convertLlmAction(action, input));
+        converted = repairLlmActions(parsed.actions ?? [], input).map((action) => convertLlmAction(action, input));
       } catch (error) {
         if (error instanceof SoldOutError) return { actions: [], intent: "none", clarify: null, language, provider: this.name, error: error.message };
         throw error;
       }
-      const guarded = askInsteadOfGuessing(actions, parsed.ask ? buildClarification(parsed.ask, actions, input) : null, input);
-      actions = guarded.actions;
-      const clarify = guarded.clarify;
+      const modelAsk = parsed.ask ? { question: parsed.ask.question, options: convertOptions(parsed.ask.options, input) } : null;
+      const { actions, questions } = collectQuestions(converted, modelAsk, input);
+      const [clarify = null, ...queue] = questions;
       if (!actions.length && !clarify && intent === "none") {
         return { actions: [], intent, clarify: null, language, provider: this.name, error: "Unclear instruction" };
       }
-      return { actions, intent, clarify, language, provider: this.name };
+      return { actions, intent, clarify, queue, language, provider: this.name };
     },
   };
+}
+
+export function answeredPending(actions: OrderAction[], input: ParserInput) {
+  const offered = pendingItemIds(input);
+  return actions.some((action) => "itemId" in action && offered.has(action.itemId));
 }
 
 export function getUnderstanding(): UnderstandingProvider {
