@@ -133,6 +133,18 @@ function tokenSimilar(a: string, b: string, threshold = 0.75) {
   return ratio >= threshold ? ratio : 0;
 }
 
+function consonantSkeleton(word: string) {
+  return word[0] + word.slice(1).replace(/[aeiou]/g, "");
+}
+
+function soundsAlike(a: string, b: string) {
+  if (!a || !b) return false;
+  if (tokenSimilar(a, b)) return true;
+  if (Math.min(a.length, b.length) < 3) return a === b;
+  const [x, y] = [consonantSkeleton(a), consonantSkeleton(b)];
+  return x === y || x.replace(/l/g, "") === y.replace(/l/g, "");
+}
+
 const COMMAND_WORDS = new Set(
   [...Object.values(VERBS).flat(), ...CUSTOMISATION_PHRASES.flatMap(([, phrases]) => phrases), "send", "bhej", "bhejo", "kitchen", "undo", "wapas", "confirm", "review", "without", "bina", "actually", "sorry"]
     .flatMap((phrase) => phrase.split(" ")),
@@ -247,7 +259,7 @@ function findMentions(tokens: Token[], entries: Entry[], menu: ParserMenuItem[])
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (token.used || FILLER.has(token.raw) || COMMAND_WORDS.has(token.raw) || PRONOUNS.has(token.raw) || token.raw in NUMBER_WORDS || /^\d+$/.test(token.raw)) continue;
-    if (variantWords.has(token.folded)) continue;
+    if ([...variantWords].some((word) => soundsAlike(word, token.folded))) continue;
     const matched = new Set<number>();
     for (const [word, ids] of vocabulary)
       if (word[0] === token.folded[0] && tokenSimilar(token.folded, word, 0.8)) for (const id of ids) matched.add(id);
@@ -268,7 +280,7 @@ function findMentions(tokens: Token[], entries: Entry[], menu: ParserMenuItem[])
     for (const index of [mention.start - 1, mention.start - 2, mention.end + 1, mention.end + 2]) {
       const token = tokens[index];
       if (!token || token.used) continue;
-      const variant = item.variants.find((candidate) => tokenSimilar(fold(candidate.name), token.folded));
+      const variant = item.variants.find((candidate) => soundsAlike(fold(candidate.name), token.folded));
       if (!variant) continue;
       const without = tokens[index - 1] && ["without", "bina", "no", "binaa"].includes(tokens[index - 1].raw);
       token.used = true;
@@ -520,7 +532,7 @@ function parseClause(clause: string, state: ParseState, inheritedVerb: Verb): Cl
           continue;
         }
         clarify = {
-          question: `Which ${clause.split(" ").find((word) => !FILLER.has(word) && !(word in NUMBER_WORDS)) ?? "one"}?`,
+          question: questionFor(state.menu, existing.map((line) => line.itemId)),
           options: existing.map((line) => {
             const saved = actions.length;
             applyToLine(line, qty, mention);
@@ -558,12 +570,8 @@ function parseClause(clause: string, state: ParseState, inheritedVerb: Verb): Cl
     if (available.length === 1) {
       actions.push(buildAdd(available[0]));
     } else {
-      const label = tokens
-        .slice(mention.start, mention.end + 1)
-        .map((token) => token.raw)
-        .join(" ");
       clarify = {
-        question: `Which ${label}?`,
+        question: questionFor(state.menu, available),
         options: available.slice(0, 6).map((id) => ({ label: itemName(state, id), actions: [buildAdd(id)] })),
       };
     }
@@ -571,29 +579,26 @@ function parseClause(clause: string, state: ParseState, inheritedVerb: Verb): Cl
   return { actions, clarify, errors, verb };
 }
 
+const ORDINAL_INDEX: Record<string, number> = {
+  first: 0, pehla: 0, pehle: 0, modalu: 0, "1st": 0, second: 1, dusra: 1, doosra: 1, "2nd": 1, third: 2, teesra: 2, "3rd": 2, fourth: 3, chautha: 3,
+};
+const ORDINALS = new Set(Object.keys(ORDINAL_INDEX));
+
 function matchPendingOption(text: string, pending: Clarification) {
   const normalized = normalize(text);
-  const ordinals: Record<string, number> = {
-    first: 0, pehla: 0, pehle: 0, modalu: 0, "1st": 0, second: 1, dusra: 1, doosra: 1, "2nd": 1, third: 2, teesra: 2, "3rd": 2, fourth: 3, chautha: 3,
-  };
-  for (const [word, index] of Object.entries(ordinals))
+  for (const [word, index] of Object.entries(ORDINAL_INDEX))
     if (new RegExp(`\\b${word}\\b`).test(normalized) && pending.options[index]) return pending.options[index];
   const tokens = normalized.split(" ").map(fold);
-  let best: { option: ClarifyOption; score: number } | null = null;
-  for (const option of pending.options) {
-    const labelTokens = normalize(option.label).split(" ").map(fold);
-    let score = 0;
-    for (const labelToken of labelTokens) if (tokens.some((token) => tokenSimilar(token, labelToken))) score += 1;
-    const ratio = score / labelTokens.length;
-    if (ratio > (best?.score ?? 0)) best = { option, score: ratio };
-  }
-  const ties = best ? pending.options.filter((option) => {
-    const labelTokens = normalize(option.label).split(" ").map(fold);
-    const score = labelTokens.filter((labelToken) => tokens.some((token) => tokenSimilar(token, labelToken))).length / labelTokens.length;
-    return Math.abs(score - (best?.score ?? 0)) < 0.01;
-  }) : [];
-  if (best && best.score >= 0.5 && ties.length === 1) return best.option;
-  return null;
+  const labels = pending.options.map((option) => normalize(option.label).split(" ").map(fold));
+  const sharedByAll = (word: string) => labels.every((label) => label.includes(word));
+  const scores = labels.map((label) => {
+    const distinctive = label.filter((word) => !sharedByAll(word));
+    const words = distinctive.length ? distinctive : label;
+    return words.filter((word) => tokens.some((token) => soundsAlike(token, word))).length / words.length;
+  });
+  const best = Math.max(...scores);
+  const winners = scores.flatMap((score, index) => (Math.abs(score - best) < 0.01 ? [index] : []));
+  return best >= 0.5 && winners.length === 1 ? pending.options[winners[0]] : null;
 }
 
 export function detectLanguage(text: string) {
@@ -606,20 +611,104 @@ export function detectLanguage(text: string) {
   return "en-IN";
 }
 
-export type MenuMention = { phrase: string; itemIds: number[] };
+export function questionFor(menu: ParserMenuItem[], itemIds: number[]) {
+  const names = [...new Set(itemIds)].map((id) => (menu.find((item) => item.id === id)?.name ?? "").toLowerCase());
+  if (names.length === 1 && names[0]) return `Which ${names[0]}?`;
+  const [first = [], ...rest] = names.map((name) => name.split(" "));
+  const shared = first.filter((word) => word && rest.every((other) => other.includes(word)));
+  return `Which ${shared.at(-1) ?? "one"}?`;
+}
 
-export function findMenuMentions(input: Pick<ParserInput, "text" | "menu">): MenuMention[] {
+export type MenuMention = { phrase: string; itemIds: number[]; variantId: string | null; variantSpoken: boolean };
+export type Ambiguity = { phrase: string; itemIds: number[]; question: string; qty: number | null };
+
+function analyseMentions(input: Pick<ParserInput, "text" | "menu">) {
   const entries = buildEntries(input.menu);
   const available = new Set(input.menu.filter((item) => item.available).map((item) => item.id));
-  return splitClauses(normalize(input.text)).flatMap((clause) => {
+  return splitClauses(normalize(input.text)).map((clause) => {
     const tokens = tokenize(clause);
-    return findMentions(tokens, entries, input.menu)
-      .map((mention) => ({
-        phrase: tokens.slice(mention.start, mention.end + 1).map((token) => token.raw).join(" "),
+    const mentions = findMentions(tokens, entries, input.menu).map((mention) => {
+      const words = tokens.slice(mention.start, mention.end + 1);
+      const item = mention.itemIds.length === 1 ? input.menu.find((candidate) => candidate.id === mention.itemIds[0]) : undefined;
+      const namedInPhrase = item?.variants.find((variant) => words.some((word) => soundsAlike(word.folded, fold(variant.name))));
+      return {
+        ...mention,
+        variantId: mention.variantId ?? namedInPhrase?.id ?? null,
         itemIds: mention.itemIds.filter((id) => available.has(id)),
-      }))
-      .filter((mention) => mention.itemIds.length > 0);
+        phrase: words.map((token) => token.raw).join(" "),
+      };
+    });
+    return { tokens, mentions: mentions.filter((mention) => mention.itemIds.length > 0) };
   });
+}
+
+export function findMenuMentions(input: Pick<ParserInput, "text" | "menu">): MenuMention[] {
+  return analyseMentions(input).flatMap(({ mentions }) =>
+    mentions.map((mention) => ({
+      phrase: mention.phrase,
+      itemIds: mention.itemIds,
+      variantId: mention.variantId,
+      variantSpoken: mention.variantId != null || mention.variantWithout !== undefined,
+    })),
+  );
+}
+
+function nameWords(name: string) {
+  return normalize(name).split(" ").filter(Boolean).map(fold);
+}
+
+export function findAmbiguities(input: Pick<ParserInput, "text" | "menu">): Ambiguity[] {
+  const clauses = analyseMentions(input);
+  const freeWords = clauses.flatMap(({ tokens, mentions }) =>
+    tokens
+      .filter((_, index) => !mentions.some((mention) => mention.itemIds.length === 1 && index >= mention.start && index <= mention.end))
+      .map((token) => token.folded),
+  );
+  const namedApart = (itemId: number, mentionWords: string[]) => {
+    const item = input.menu.find((candidate) => candidate.id === itemId);
+    return [item?.name ?? "", ...(item?.aliases ?? [])].some((name) => {
+      const extra = nameWords(name).filter((word) => !FILLER.has(word) && !mentionWords.some((own) => soundsAlike(own, word)));
+      return extra.length > 0 && extra.every((word) => freeWords.some((spoken) => soundsAlike(spoken, word)));
+    });
+  };
+  const namedExactly = new Set(clauses.flatMap(({ mentions }) => mentions.filter((mention) => mention.itemIds.length === 1).map((mention) => mention.itemIds[0])));
+  return clauses.flatMap(({ tokens, mentions }) => {
+    const numbers = findNumbers(tokens);
+    const spokenQty = (start: number, end: number) =>
+      numbers.filter((n) => n.index < start && n.index >= start - 3).pop()?.value ??
+      numbers.find((n) => n.index > end && n.index <= end + 3)?.value ??
+      null;
+    return mentions
+      .filter((mention) => mention.itemIds.length > 1)
+      .filter((mention) => {
+        const mentionWords = tokens.slice(mention.start, mention.end + 1).map((token) => token.folded);
+        return !mention.itemIds.some((id) => namedExactly.has(id) || namedApart(id, mentionWords));
+      })
+      .map((mention) => ({
+        phrase: mention.phrase,
+        itemIds: mention.itemIds,
+        question: questionFor(input.menu, mention.itemIds),
+        qty: spokenQty(mention.start, mention.end),
+      }));
+  });
+}
+
+const ANSWER_FILLER = new Set(["wala", "wali", "wale", "vala", "vali", "one", "the", "please", "dena", "de", "do", "dijiye", "chahiye", "haan", "yes", "ok", "okay", "ji", "bhai"]);
+
+export function answerToPending(text: string, pending: Clarification): number {
+  const option = matchPendingOption(text, pending);
+  if (!option) return -1;
+  const labelWords = pending.options.flatMap((candidate) => normalize(candidate.label).split(" ").map(fold));
+  const leftover = normalize(text)
+    .split(" ")
+    .filter((word) => word && !ANSWER_FILLER.has(word) && !FILLER.has(word) && !(word in NUMBER_WORDS) && !/^\d+$/.test(word) && !ORDINALS.has(word))
+    .filter((word) => !labelWords.some((label) => soundsAlike(fold(word), label)));
+  return leftover.length ? -1 : pending.options.indexOf(option);
+}
+
+export function wordSpoken(text: string, word: string) {
+  const spoken = normalize(text).split(" ").map(fold);
+  return nameWords(word).every((wanted) => spoken.some((candidate) => soundsAlike(candidate, wanted)));
 }
 
 export function parseCommand(input: ParserInput): Understanding {
@@ -629,8 +718,8 @@ export function parseCommand(input: ParserInput): Understanding {
   if (!text) return { ...base, error: "I did not catch that" };
 
   if (input.pending) {
-    const option = matchPendingOption(input.text, input.pending);
-    if (option) return { ...base, actions: option.actions };
+    const index = answerToPending(input.text, input.pending);
+    if (index >= 0) return { ...base, actions: input.pending.options[index].actions };
   }
 
   const state: ParseState = { customisationIndex: customisationIndexFor(input.menu), menu: input.menu, lines: input.lines, lastLineIds: input.lastLineIds, entries: buildEntries(input.menu) };
