@@ -132,3 +132,45 @@ describe("sarvam understanding safety", () => {
     expect(result.clarify!.options.map((o) => o.label)).toEqual(["Butter Chicken", "Chicken Tikka", "Chicken Biryani"]);
   });
 });
+
+describe("dosa ambiguity", () => {
+  const MASALA_DOSA = 27;
+  const PLAIN_DOSA = 28;
+  const DAL_MAKHANI = 11;
+  const userMessage = () => String((lastBody as any).messages[1].content);
+
+  test("prompt tells the model which words are ambiguous", async () => {
+    const order = getOrCreateOpenOrder(4);
+    nextContent = JSON.stringify({ intent: "none", actions: [], ask: { question: "Which dosa?", options: [{ op: "add", item: MASALA_DOSA }, { op: "add", item: PLAIN_DOSA }] } });
+    await runCommand(order.id, "add dosa", "voice");
+    expect(userMessage()).toContain('AMBIGUOUS: "dosa" = 27 Masala Dosa | 28 Plain Dosa');
+  });
+
+  test("a guessed dosa becomes a question, other actions still apply", async () => {
+    const order = getOrCreateOpenOrder(5);
+    nextContent = JSON.stringify({ intent: "none", actions: [{ op: "add", item: DAL_MAKHANI, qty: 1 }, { op: "add", item: MASALA_DOSA, qty: 2 }] });
+    const result = await runCommand(order.id, "ek dal makhani aur do dosa", "voice");
+    expect(result.status).toBe("clarify");
+    expect(result.clarify!.question).toBe("Which dosa?");
+    expect(result.clarify!.options.map((o) => o.label)).toEqual(["Masala Dosa", "Plain Dosa"]);
+    expect(lines(order.id)).toEqual(["1 Dal Makhani"]);
+  });
+
+  test("explicit dish name is not second-guessed", async () => {
+    const order = getOrCreateOpenOrder(6);
+    nextContent = JSON.stringify({ intent: "none", actions: [{ op: "add", item: MASALA_DOSA, qty: 1 }] });
+    const result = await runCommand(order.id, "ek masala dosa", "voice");
+    expect(result.status).toBe("applied");
+    expect(userMessage()).toContain("AMBIGUOUS: none");
+    expect(lines(order.id)).toEqual(["1 Masala Dosa"]);
+  });
+
+  test("leaked placeholder variant is rejected before it reaches the order", async () => {
+    const order = getOrCreateOpenOrder(7);
+    nextContent = JSON.stringify({ intent: "none", actions: [{ op: "add", item: MASALA_DOSA, qty: 1, variant: "id" }] });
+    const result = await runCommand(order.id, "ek masala dosa", "voice");
+    expect(result.fallbackReason).toContain('Masala Dosa has no variant "id"');
+    expect(result.provider).toBe("rule");
+    expect(lines(order.id)).toEqual(["1 Masala Dosa"]);
+  });
+});

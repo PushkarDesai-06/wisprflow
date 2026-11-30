@@ -606,6 +606,22 @@ export function detectLanguage(text: string) {
   return "en-IN";
 }
 
+export type MenuMention = { phrase: string; itemIds: number[] };
+
+export function findMenuMentions(input: Pick<ParserInput, "text" | "menu">): MenuMention[] {
+  const entries = buildEntries(input.menu);
+  const available = new Set(input.menu.filter((item) => item.available).map((item) => item.id));
+  return splitClauses(normalize(input.text)).flatMap((clause) => {
+    const tokens = tokenize(clause);
+    return findMentions(tokens, entries, input.menu)
+      .map((mention) => ({
+        phrase: tokens.slice(mention.start, mention.end + 1).map((token) => token.raw).join(" "),
+        itemIds: mention.itemIds.filter((id) => available.has(id)),
+      }))
+      .filter((mention) => mention.itemIds.length > 0);
+  });
+}
+
 export function parseCommand(input: ParserInput): Understanding {
   const language = detectLanguage(input.text);
   const base: Understanding = { actions: [], intent: "none", clarify: null, language, provider: "rule" };

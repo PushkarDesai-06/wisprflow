@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Clarification, ClarifyOption, OrderAction, Understanding } from "@/core/actions";
 import { orderActionSchema } from "@/core/actions";
-import { detectLanguage, type ParserInput, parseCommand } from "@/core/rule-parser";
+import { detectLanguage, findMenuMentions, type MenuMention, type ParserInput, parseCommand } from "@/core/rule-parser";
 import { config } from "./config";
 
 export interface UnderstandingProvider {
@@ -92,51 +92,109 @@ export class SoldOutError extends Error {
   }
 }
 
+const ITEM_OPS: LlmAction["op"][] = ["add", "replace"];
+
+export function llmActionRules(input: ParserInput) {
+  const available = new Map(input.menu.filter((item) => item.available).map((item) => [item.id, item]));
+  const lineItems = new Map(input.lines.map((line) => [line.lineId, line.itemId]));
+  return llmAction.superRefine((raw, ctx) => {
+    const fail = (message: string) => ctx.addIssue({ code: "custom", message });
+    const needsItem = ITEM_OPS.includes(raw.op);
+    const needsLine = raw.op !== "add";
+    if (needsItem && (raw.item == null || !available.has(raw.item))) fail(`item ${raw.item} is not an available menu item`);
+    if (needsLine && (raw.line == null || !lineItems.has(raw.line))) fail(`line ${raw.line} is not in the order`);
+    if (raw.op === "set_qty" && raw.qty == null) fail("set_qty needs qty");
+    if (raw.op === "change_qty" && !raw.delta) fail("change_qty needs delta");
+    if (raw.op === "set_variant" && !raw.variant) fail("set_variant needs variant");
+
+    const targetId = needsItem ? raw.item : raw.line != null ? lineItems.get(raw.line) : undefined;
+    const target = input.menu.find((item) => item.id === targetId);
+    if (!target) return;
+    const usesVariant = needsItem || raw.op === "set_variant";
+    if (usesVariant && raw.variant != null && !target.variants.some((variant) => variant.id === raw.variant)) {
+      fail(`${target.name} has no variant "${raw.variant}"`);
+    }
+    if (raw.op === "add" || raw.op === "customise") {
+      const invalid = [...(raw.add ?? []), ...(raw.remove ?? [])].filter((id) => !target.customisations.some((c) => c.id === id));
+      if (invalid.length) fail(`${target.name} does not allow: ${invalid.join(", ")}`);
+    }
+  });
+}
+
 export function convertLlmAction(raw: LlmAction, input: ParserInput): OrderAction {
-  const lineIds = new Set(input.lines.map((line) => line.lineId));
-  const itemIds = new Set(input.menu.filter((item) => item.available).map((item) => item.id));
-  const needLine = () => {
-    if (raw.line == null || !lineIds.has(raw.line)) throw new Error(`line ${raw.line} is not in the order`);
-    return raw.line;
-  };
-  const needItem = () => {
+  if (ITEM_OPS.includes(raw.op)) {
     const soldOut = input.menu.find((item) => item.id === raw.item && !item.available);
     if (soldOut) throw new SoldOutError(soldOut.name);
-    if (raw.item == null || !itemIds.has(raw.item)) throw new Error(`item ${raw.item} is not an available menu item`);
-    return raw.item;
-  };
+  }
+  const checked = llmActionRules(input).safeParse(raw);
+  if (!checked.success) throw new Error(checked.error.issues.map((issue) => issue.message).join("; "));
+
+  const line = raw.line!;
+  const item = raw.item!;
   const positiveQty = raw.qty && raw.qty > 0 ? raw.qty : undefined;
   let action: OrderAction;
   switch (raw.op) {
     case "add":
-      action = { type: "add", itemId: needItem(), variantId: raw.variant ?? null, qty: positiveQty ?? 1, customisations: raw.add ?? [], note: raw.note ?? undefined };
+      action = { type: "add", itemId: item, variantId: raw.variant ?? null, qty: positiveQty ?? 1, customisations: raw.add ?? [], note: raw.note ?? undefined };
       break;
     case "remove":
-      action = { type: "remove", lineId: needLine(), qty: positiveQty };
+      action = { type: "remove", lineId: line, qty: positiveQty };
       break;
     case "set_qty":
-      if (raw.qty == null) throw new Error("set_qty needs qty");
-      action = { type: "set_quantity", lineId: needLine(), qty: raw.qty };
+      action = { type: "set_quantity", lineId: line, qty: raw.qty! };
       break;
     case "change_qty":
-      if (!raw.delta) throw new Error("change_qty needs delta");
-      action = { type: "change_quantity", lineId: needLine(), delta: raw.delta };
+      action = { type: "change_quantity", lineId: line, delta: raw.delta! };
       break;
     case "customise":
-      action = { type: "customise", lineId: needLine(), add: raw.add ?? [], remove: raw.remove ?? [] };
+      action = { type: "customise", lineId: line, add: raw.add ?? [], remove: raw.remove ?? [] };
       break;
     case "set_variant":
-      if (!raw.variant) throw new Error("set_variant needs variant");
-      action = { type: "set_variant", lineId: needLine(), variantId: raw.variant };
+      action = { type: "set_variant", lineId: line, variantId: raw.variant! };
       break;
     case "replace":
-      action = { type: "replace", lineId: needLine(), itemId: needItem(), variantId: raw.variant ?? null };
+      action = { type: "replace", lineId: line, itemId: item, variantId: raw.variant ?? null };
       break;
     case "note":
-      action = { type: "set_note", lineId: needLine(), note: raw.note ?? "" };
+      action = { type: "set_note", lineId: line, note: raw.note ?? "" };
       break;
   }
   return orderActionSchema.parse(action);
+}
+
+function ambiguousMentions(input: ParserInput) {
+  return findMenuMentions(input).filter((mention) => mention.itemIds.length > 1);
+}
+
+function describeAmbiguous(mentions: MenuMention[], input: ParserInput) {
+  if (!mentions.length) return "none";
+  const name = (id: number) => input.menu.find((item) => item.id === id)?.name ?? `Item ${id}`;
+  return mentions.map((mention) => `"${mention.phrase}" = ${mention.itemIds.map((id) => `${id} ${name(id)}`).join(" | ")}`).join("; ");
+}
+
+export function askInsteadOfGuessing(actions: OrderAction[], clarify: Clarification | null, input: ParserInput) {
+  if (clarify) return { actions, clarify };
+  const mentions = findMenuMentions(input);
+  const namedExactly = new Set(mentions.filter((mention) => mention.itemIds.length === 1).map((mention) => mention.itemIds[0]));
+  for (const mention of mentions) {
+    if (mention.itemIds.length < 2) continue;
+    const guess = actions.find((action) => action.type === "add" && mention.itemIds.includes(action.itemId) && !namedExactly.has(action.itemId));
+    if (guess?.type !== "add") continue;
+    const options = mention.itemIds.slice(0, 6).map((itemId): ClarifyOption => {
+      const allowed = input.menu.find((item) => item.id === itemId)?.customisations.map((c) => c.id) ?? [];
+      const option: OrderAction = {
+        type: "add",
+        itemId,
+        variantId: null,
+        qty: guess.qty,
+        customisations: (guess.customisations ?? []).filter((id) => allowed.includes(id)),
+        note: guess.note,
+      };
+      return { label: optionLabel(option, input), actions: [option] };
+    });
+    return { actions: actions.filter((action) => action !== guess), clarify: { question: `Which ${mention.phrase}?`, options } };
+  }
+  return { actions, clarify };
 }
 
 export function extractJson(content: string): unknown {
@@ -189,7 +247,7 @@ Numbers: ek/ondu=1, do/eradu=2, teen/mooru=3, char/naalku=4, paanch/aidu=5.
 
 Output ONLY one compact JSON object: {"intent":"none","actions":[...]} and, only when truly needed, "ask".
 Action fields (include only the ones that apply):
-- {"op":"add","item":ID,"qty":N,"variant":"id","add":["custom_id"],"note":"text"}
+- {"op":"add","item":ID,"qty":N} plus optional "variant":VARIANT_ID (only if that item lists variants), "add":[CUSTOM_ID], "note":"text"
 - {"op":"remove","line":ID} or {"op":"remove","line":ID,"qty":N} to remove only N
 - {"op":"set_qty","line":ID,"qty":N}      "make it N", "N kar do", "N maadi"
 - {"op":"change_qty","line":ID,"delta":N}  "N more", "ek aur", "innondu" (negative to reduce)
@@ -202,8 +260,8 @@ Rules:
 1. Only use item IDs from MENU and line IDs from CURRENT ORDER. Never invent dishes. Never add SOLD OUT items.
 2. If the dish is already in CURRENT ORDER, act on its line (set_qty, change_qty, remove, customise). Use add only for new dishes.
 3. "it", "woh", "that", "adu" mean the LAST CHANGED line.
-4. A word that matches one item's name or alias is that item (coffee = Filter Coffee, naan = Naan, soda = Fresh Lime Soda). Do not ask.
-5. Use "ask" ONLY when a word matches several different menu dishes and the current order does not settle it, e.g. "one chicken". Put one complete action per option in ask.options and leave actions empty. Almost every command needs no ask.
+4. A word that matches exactly one item's name or alias is that item (coffee = Filter Coffee, naan = Naan, soda = Fresh Lime Soda). Do not ask.
+5. AMBIGUOUS lists words that match several menu dishes, e.g. "chicken" or "dosa". For those, use "ask" with one complete action per option and leave that dish out of actions. Never pick one of them yourself. The only exception is when exactly one of them is already in CURRENT ORDER: then act on that line. Do not ask about anything else.
 6. intent "send" for send to kitchen / KOT bhej do; "undo" for undo / wapas; "review" only for confirm / review / repeat the order. Otherwise "none".
 7. Noise or no order instruction: {"intent":"none","actions":[],"unclear":true}.`;
 
@@ -213,7 +271,8 @@ Order: line 3: 2 x Naan (Butter) [item 19]
 "do aur naan" => {"intent":"none","actions":[{"op":"change_qty","line":3,"delta":2}]}
 "ek naan without butter" => {"intent":"none","actions":[{"op":"remove","line":3,"qty":1},{"op":"add","item":19,"qty":1,"variant":"plain"}]}
 "make it four" (last changed line 3) => {"intent":"none","actions":[{"op":"set_qty","line":3,"qty":4}]}
-"add one chicken" => {"intent":"none","actions":[],"ask":{"question":"Which chicken?","options":[{"op":"add","item":15,"qty":1},{"op":"add","item":4,"qty":1},{"op":"add","item":25,"qty":1}]}}
+"add one chicken" (AMBIGUOUS: "chicken" = 15 Butter Chicken | 4 Chicken Tikka | 25 Chicken Biryani) => {"intent":"none","actions":[],"ask":{"question":"Which chicken?","options":[{"op":"add","item":15,"qty":1},{"op":"add","item":4,"qty":1},{"op":"add","item":25,"qty":1}]}}
+"ek dal makhani aur ek dosa" (AMBIGUOUS: "dosa" = 27 Masala Dosa | 28 Plain Dosa) => {"intent":"none","actions":[{"op":"add","item":11,"qty":1}],"ask":{"question":"Which dosa?","options":[{"op":"add","item":27,"qty":1},{"op":"add","item":28,"qty":1}]}}
 "KOT bhej do" => {"intent":"send","actions":[]}`;
 
 function optionLabel(action: OrderAction, input: ParserInput) {
@@ -288,7 +347,7 @@ export function createSarvamUnderstanding(apiKey: string, model: string): Unders
     async parse(input) {
       const recent = input.recentTurns.slice(-4).map((turn) => `- "${turn.transcript}" => ${turn.summary || "no change"}`).join("\n") || "(none)";
       const pending = input.pending ? `OPEN QUESTION: ${input.pending.question} (${input.pending.options.map((option) => option.label).join(" | ")})` : "OPEN QUESTION: none";
-      const user = `MENU:\n${describeMenu(input)}\n\nCURRENT ORDER:\n${describeOrder(input)}\nLAST CHANGED LINE: ${input.lastLineIds.at(-1) ?? "none"}\nRECENT:\n${recent}\n${pending}\n\nWAITER SAID: "${input.text}"`;
+      const user = `MENU:\n${describeMenu(input)}\n\nCURRENT ORDER:\n${describeOrder(input)}\nLAST CHANGED LINE: ${input.lastLineIds.at(-1) ?? "none"}\nRECENT:\n${recent}\n${pending}\nAMBIGUOUS: ${describeAmbiguous(ambiguousMentions(input), input)}\n\nWAITER SAID: "${input.text}"`;
       const schema = buildActionSchema(input);
 
       let parsed: z.infer<typeof llmResponse> | null = null;
@@ -312,7 +371,9 @@ export function createSarvamUnderstanding(apiKey: string, model: string): Unders
         if (error instanceof SoldOutError) return { actions: [], intent: "none", clarify: null, language, provider: this.name, error: error.message };
         throw error;
       }
-      const clarify = parsed.ask ? buildClarification(parsed.ask, actions, input) : null;
+      const guarded = askInsteadOfGuessing(actions, parsed.ask ? buildClarification(parsed.ask, actions, input) : null, input);
+      actions = guarded.actions;
+      const clarify = guarded.clarify;
       if (!actions.length && !clarify && intent === "none") {
         return { actions: [], intent, clarify: null, language, provider: this.name, error: "Unclear instruction" };
       }
