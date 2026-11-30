@@ -30,6 +30,20 @@ const cases: Case[] = [
   { text: "Paneer tikka bola tha, paneer butter masala nahi", expect: '[{"type":"replace","lineId":2,"itemId":1,"variantId":null}]' },
   { text: "send the order to the kitchen", expect: "send" },
   { text: "ek fish amritsari", expect: "nothing" },
+  {
+    text: "inme se 2 soda salted kar do",
+    expect: '[{"type":"remove","lineId":3,"qty":2},{"type":"add","itemId":34,"variantId":"salted","qty":2,"customisations":[]}]',
+  },
+  { text: "sab soda salted kar do", expect: '[{"type":"set_variant","lineId":3,"variantId":"salted"}]' },
+  { text: "4 नान", expect: "ask" },
+  {
+    text: "3 chicken बिरयानी कर दो। उसमें से 2 full और 1 half होना चाहिए।",
+    expect: '[{"type":"add","itemId":25,"variantId":"full","qty":2,"customisations":[]},{"type":"add","itemId":25,"variantId":"half","qty":1,"customisations":[]}]',
+  },
+  {
+    text: "Add 5 full chicken biryanis, make 2 of them less spicy and 3 of them more spicy.",
+    expect: '[{"type":"add","itemId":25,"variantId":"full","qty":2,"customisations":["less_spicy"]},{"type":"add","itemId":25,"variantId":"full","qty":3,"customisations":["extra_spicy"]}]',
+  },
 ];
 
 const model = process.argv[2] ?? "sarvam-105b-conversations";

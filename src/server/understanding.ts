@@ -224,7 +224,7 @@ function describeMenu(input: ParserInput) {
     .map((item) => {
       const parts = [`${item.id} ${item.name}`];
       if (item.aliases.length) parts.push(`aka ${item.aliases.join(", ")}`);
-      if (item.variants.length) parts.push(`variants ${item.variants.map((v) => v.id).join("/")} (default ${item.variants[0].id})`);
+      if (item.variants.length) parts.push(`variants ${item.variants.map((v) => v.id).join("/")}`);
       if (item.customisations.length) parts.push(`custom ${item.customisations.map((c) => c.id).join(",")}`);
       if (!item.available) parts.push("SOLD OUT");
       return parts.join(" | ");
@@ -263,17 +263,30 @@ Rules:
 4. A word that matches exactly one item's name or alias is that item (coffee = Filter Coffee, naan = Naan, soda = Fresh Lime Soda). Do not ask.
 5. AMBIGUOUS lists words that match several menu dishes, e.g. "chicken" or "dosa". For those, use "ask" with one complete action per option and leave that dish out of actions. Never pick one of them yourself. The only exception is when exactly one of them is already in CURRENT ORDER: then act on that line. Do not ask about anything else.
 6. intent "send" for send to kitchen / KOT bhej do; "undo" for undo / wapas; "review" only for confirm / review / repeat the order. Otherwise "none".
-7. Noise or no order instruction: {"intent":"none","actions":[],"unclear":true}.`;
+7. Noise or no order instruction: {"intent":"none","actions":[],"unclear":true}.
+8. A new dish split into groups is one add per group, and only the groups, never the total as well: "3 biryani, 2 full 1 half" = add 2 full + add 1 half; "add 5 biryani, make 2 of them less spicy and 3 extra spicy" = add 2 less_spicy + add 3 extra_spicy. Words like "of them", "usme se", "उसमें से" right after a new dish refer to that new dish, not to CURRENT ORDER.
+   For a dish already in CURRENT ORDER, a number smaller than its line's qty means only that many: "2 of these", "inme se 2", "isme 2", "ek ko", "do ko". Remove that many from the line and add them back with the change. Change the whole line when no such number is given or the waiter says all / sab / ellaa.
+   Never touch a line the waiter did not refer to. A dish you add in this reply has no line ID yet, so never follow an add with set_variant, customise or set_qty for it. Never send two set_variant for the same line.
+9. Set "variant" only when the waiter says it (butter naan, half biryani, plain). Otherwise leave it out.`;
 
 const FEW_SHOTS = `Examples:
 Order: line 3: 2 x Naan (Butter) [item 19]
 "naan four kar do aur ek dal makhani" => {"intent":"none","actions":[{"op":"set_qty","line":3,"qty":4},{"op":"add","item":11,"qty":1}]}
 "do aur naan" => {"intent":"none","actions":[{"op":"change_qty","line":3,"delta":2}]}
 "ek naan without butter" => {"intent":"none","actions":[{"op":"remove","line":3,"qty":1},{"op":"add","item":19,"qty":1,"variant":"plain"}]}
+"3 chicken biryani kar do, usme se 2 full aur 1 half" => {"intent":"none","actions":[{"op":"add","item":25,"qty":2,"variant":"full"},{"op":"add","item":25,"qty":1,"variant":"half"}]}
+"add 5 chicken biryani, make 2 of them less spicy and 3 of them extra spicy" => {"intent":"none","actions":[{"op":"add","item":25,"qty":2,"add":["less_spicy"]},{"op":"add","item":25,"qty":3,"add":["extra_spicy"]}]}
 "make it four" (last changed line 3) => {"intent":"none","actions":[{"op":"set_qty","line":3,"qty":4}]}
 "add one chicken" (AMBIGUOUS: "chicken" = 15 Butter Chicken | 4 Chicken Tikka | 25 Chicken Biryani) => {"intent":"none","actions":[],"ask":{"question":"Which chicken?","options":[{"op":"add","item":15,"qty":1},{"op":"add","item":4,"qty":1},{"op":"add","item":25,"qty":1}]}}
 "ek dal makhani aur ek dosa" (AMBIGUOUS: "dosa" = 27 Masala Dosa | 28 Plain Dosa) => {"intent":"none","actions":[{"op":"add","item":11,"qty":1}],"ask":{"question":"Which dosa?","options":[{"op":"add","item":27,"qty":1},{"op":"add","item":28,"qty":1}]}}
-"KOT bhej do" => {"intent":"send","actions":[]}`;
+"KOT bhej do" => {"intent":"send","actions":[]}
+"4 naan" => {"intent":"none","actions":[{"op":"add","item":19,"qty":4}]}
+
+Order: line 5: 4 x Mutton Biryani [item 26]
+line 6: 3 x Chicken Biryani (Full) [item 25]
+"ab 2 spicy hona chahiye isme" (last changed line 5) => {"intent":"none","actions":[{"op":"remove","line":5,"qty":2},{"op":"add","item":26,"qty":2,"add":["extra_spicy"]}]}
+"sab spicy kar do" (last changed line 5) => {"intent":"none","actions":[{"op":"customise","line":5,"add":["extra_spicy"]}]}
+"chicken biryani mein se ek half kar do" => {"intent":"none","actions":[{"op":"remove","line":6,"qty":1},{"op":"add","item":25,"qty":1,"variant":"half"}]}`;
 
 function optionLabel(action: OrderAction, input: ParserInput) {
   const item = "itemId" in action ? input.menu.find((candidate) => candidate.id === action.itemId) : undefined;
